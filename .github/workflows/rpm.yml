@@ -109,10 +109,19 @@ jobs:
           why="$RUNNER_TEMP/build.log"
           tail -c 1500 "$why" 2>/dev/null || true
 
+      # Copied flat, because an artifact uploaded from rpmbuild/RPMS/* keeps the
+      # arch directory and the release job's dist/*.rpm then matches nothing.
+      - name: Collect the package
+        run: |
+          set -eux
+          mkdir -p out
+          cp rpmbuild/RPMS/*/mongocsv-*.rpm out/
+          ls -l out
+
       - uses: actions/upload-artifact@v4
         with:
           name: mongocsv-rpm
-          path: rpmbuild/RPMS/*/mongocsv-*.rpm
+          path: out/*.rpm
           if-no-files-found: error
 
   release:
@@ -128,7 +137,13 @@ jobs:
           name: mongocsv-rpm
           path: dist
 
+      - name: Show what will be uploaded
+        run: |
+          set -eux
+          find dist -name '*.rpm' -print -exec ls -l {} +
+          test -n "$(find dist -name '*.rpm' -print -quit)"
+
       - uses: softprops/action-gh-release@v2
         with:
-          files: dist/*.rpm
+          files: dist/**/*.rpm
           generate_release_notes: true
