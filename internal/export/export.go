@@ -1,0 +1,214 @@
+// Package export turns the rows mongosh returned into a CSV a business user can
+// open in Excel: nested documents become dotted columns, arrays and anything
+// else structured stay one cell of JSON, and BSON wrappers ($oid, $date,
+// $numberDecimal) become the plain value.
+package export
+
+import (
+	"encoding/csv"
+	"encoding/json"
+	"fmt"
+	"io"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const maxDepth = 8
+
+// Cell is one value as it goes into a CSV cell.
+func Cell(value any) string {
+	switch typed := value.(type) {
+	case nil:
+		return ""
+	case string:
+		return typed
+	case json.Number:
+		return typed.String()
+	case bool:
+		if typed {
+			return "true"
+		}
+		return "false"
+	case float64:
+		return strconv.FormatFloat(typed, 'f', -1, 64)
+	case float32:
+		return strconv.FormatFloat(float64(typed), 'f', -1, 64)
+	case int:
+		return strconv.Itoa(typed)
+	case int64:
+		return strconv.FormatInt(typed, 10)
+	case map[string]any, []any:
+		encoded, err := json.Marshal(typed)
+		if err != nil {
+			return fmt.Sprint(typed)
+		}
+		return string(encoded)
+	default:
+		return fmt.Sprint(typed)
+	}
+}
+
+// Row flattens one document into dotted keys.
+func Row(doc map[string]any) map[string]string {
+	out := make(map[string]string, len(doc))
+	for key, value := range doc {
+		flatten(key, value, out, 0)
+	}
+	return out
+}
+
+func flatten(prefix string, value any, out map[string]string, depth int) {
+	value = unwrap(value)
+
+	switch typed := value.(type) {
+	case map[string]any:
+		if depth >= maxDepth || len(typed) == 0 {
+			out[prefix] = Cell(typed)
+			return
+		}
+		for key, inner := range typed {
+			flatten(prefix+"."+key, inner, out, depth+1)
+		}
+	case []any:
+		out[prefix] = Cell(typed)
+	default:
+		out[prefix] = Cell(value)
+	}
+}
+
+// unwrap turns mongosh's {$oid: "..."} style wrappers back into plain values.
+func unwrap(value any) any {
+	for i := 0; i < 6; i++ {
+		object, ok := value.(map[string]any)
+		if !ok || len(object) != 1 {
+			return value
+		}
+		var key string
+		var inner any
+		for k, v := range object {
+			key, inner = k, v
+		}
+		switch key {
+		case "$oid", "$numberDecimal", "$numberLong", "$numberInt", "$numberDouble", "$number", "$binary", "$timestamp", "$ts", "$uuid", "$symbol", "$key":
+			return Cell(unwrap(inner))
+		case "$date":
+			return dateCell(unwrap(inner))
+		default:
+			return value
+		}
+	}
+	return value
+}
+
+// dateCell keeps a readable timestamp: a millisecond count becomes UTC ISO, an
+// ISO string is left alone.
+func dateCell(value any) string {
+	text := Cell(value)
+	if text == "" {
+		return ""
+	}
+	if millis, err := strconv.ParseInt(text, 10, 64); err == nil {
+		return time.UnixMilli(millis).UTC().Format("2006-01-02T15:04:05.000Z")
+	}
+	return text
+}
+
+// Columns is the header line: the order the script produced first, then
+// whatever else turned up, alphabetically. Nested documents keep their parent's
+// position with their sub-columns grouped under it.
+func Columns(rows []map[string]any, hint []string) []string {
+	flat := make([]map[string]string, len(rows))
+	union := map[string]bool{}
+	for i, row := range rows {
+		flat[i] = Row(row)
+		for key := range flat[i] {
+			union[key] = true
+		}
+	}
+
+	var order []string
+	seen := map[string]bool{}
+	add := func(key string) {
+		if key == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		order = append(order, key)
+	}
+
+	for _, parent := range hint {
+		var children []string
+		for key := range union {
+			if key == parent || strings.HasPrefix(key, parent+".") {
+				children = append(children, key)
+			}
+		}
+		sort.Strings(children)
+		if len(children) == 0 {
+			// hinted but empty in every row: still worth a column
+			add(parent)
+			continue
+		}
+		for _, child := range children {
+			add(child)
+		}
+	}
+
+	rest := make([]string, 0, len(union))
+	for key := range union {
+		if !seen[key] {
+			rest = append(rest, key)
+		}
+	}
+	sort.Strings(rest)
+	for _, key := range rest {
+		add(key)
+	}
+	return order
+}
+
+// Records is the CSV body as strings, for the preview table in the browser.
+// limit of 0 means everything.
+func Records(rows []map[string]any, columns []string, limit int) [][]string {
+	if limit > 0 && len(rows) > limit {
+		rows = rows[:limit]
+	}
+	out := make([][]string, 0, len(rows))
+	for _, row := range rows {
+		flat := Row(row)
+		line := make([]string, len(columns))
+		for i, column := range columns {
+			line[i] = flat[column]
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// Write writes the whole CSV. excel puts a UTF-8 byte order mark in front, which
+// is what makes Excel open accented text correctly on Windows.
+func Write(w io.Writer, columns []string, rows []map[string]any, excel bool) error {
+	if excel {
+		if _, err := io.WriteString(w, "\ufeff"); err != nil {
+			return err
+		}
+	}
+	writer := csv.NewWriter(w)
+	if err := writer.Write(columns); err != nil {
+		return err
+	}
+	record := make([]string, len(columns))
+	for _, row := range rows {
+		flat := Row(row)
+		for i, column := range columns {
+			record[i] = flat[column]
+		}
+		if err := writer.Write(record); err != nil {
+			return err
+		}
+	}
+	writer.Flush()
+	return writer.Error()
+}

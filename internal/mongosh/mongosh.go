@@ -1,0 +1,321 @@
+// Package mongosh runs a user's JavaScript through the real mongosh binary and
+// brings back rows the tool can turn into a CSV.
+//
+// The user's script is wrapped: a small prelude gives it emit() and emitRow(),
+// and a footer prints the collected rows as JSON between two markers. That is
+// the whole contract — no shell quoting, no parsing of mongosh's own shell
+// output, and it behaves exactly like the command it replaces:
+//
+//	mongosh "mongodb://user:pass@host:port/?authSource=admin" --quiet --file query.js
+package mongosh
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// The markers live on their own lines in stdout, so anything the script itself
+// prints is still just log output.
+const (
+	markerColumns = "__MONGOCSV_COLS__"
+	markerRows    = "__MONGOCSV_ROWS__"
+)
+
+// ErrNotFound means the mongosh binary is missing on this host.
+var ErrNotFound = errors.New("mongosh is not installed or not on PATH")
+
+// Runner knows which binary to start.
+type Runner struct {
+	Bin string
+}
+
+// Output is one script's result.
+type Output struct {
+	Columns []string
+	Rows    []map[string]any
+	Log     []string
+	Stdout  string
+	Stderr  string
+	Elapsed time.Duration
+
+	// TextFallback is set when the script produced no rows and its plain output
+	// was turned into a single "output" column, so the UI can say so.
+	TextFallback bool
+}
+
+func (r Runner) bin() string {
+	if strings.TrimSpace(r.Bin) == "" {
+		return "mongosh"
+	}
+	return r.Bin
+}
+
+// Run executes code against uri. The caller's context carries the time limit:
+// when it expires mongosh is killed.
+func (r Runner) Run(ctx context.Context, uri, code string) (*Output, error) {
+	dir, err := os.MkdirTemp("", "mongocsv-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+
+	path := filepath.Join(dir, "query.js")
+	script := prelude + "\n" + code + "\n" + footer
+	if err := os.WriteFile(path, []byte(script), 0o600); err != nil {
+		return nil, err
+	}
+	return r.exec(ctx, uri, "--quiet", "--file", path)
+}
+
+// Ping is the "Test" button: connect and ask the server for its version.
+func (r Runner) Ping(ctx context.Context, uri string) (string, error) {
+	out, err := r.exec(ctx, uri, "--quiet", "--eval",
+		`JSON.stringify({ version: db.version(), ping: db.runCommand({ping: 1}).ok })`)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out.Stdout), nil
+}
+
+// Databases lists the databases the login can see, for the picker in the form.
+func (r Runner) Databases(ctx context.Context, uri string) ([]string, error) {
+	out, err := r.exec(ctx, uri, "--quiet", "--eval",
+		`JSON.stringify(db.adminCommand({listDatabases: 1, nameOnly: true}).databases.map(function (d) { return d.name; }))`)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out.Stdout)), &names); err != nil {
+		return nil, fmt.Errorf("cannot read the database list: %w", err)
+	}
+	return names, nil
+}
+
+func (r Runner) exec(ctx context.Context, uri string, args ...string) (*Output, error) {
+	cmd := exec.CommandContext(ctx, r.bin(), append([]string{uri}, args...)...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	start := time.Now()
+	err := cmd.Run()
+	res := &Output{
+		Stdout:  stdout.String(),
+		Stderr:  stderr.String(),
+		Elapsed: time.Since(start),
+	}
+
+	if err != nil {
+		var execErr *exec.Error
+		if errors.As(err, &execErr) {
+			return res, fmt.Errorf("%w (%s)", ErrNotFound, r.bin())
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			return res, errors.New("mongosh was still running when the time limit ran out")
+		}
+		detail := firstErrorLine(res.Stderr, res.Stdout)
+		if detail == "" {
+			return res, fmt.Errorf("mongosh failed: %v", err)
+		}
+		return res, errors.New(detail)
+	}
+
+	cols, rows, logLines, err := parse(res.Stdout)
+	if err != nil {
+		return res, err
+	}
+	res.Columns, res.Rows, res.Log = cols, rows, logLines
+	if len(res.Rows) == 0 && len(res.Log) > 0 {
+		// The script printed plain text instead of emit(). Hand back a CSV with
+		// one column rather than an empty file.
+		res.Rows = make([]map[string]any, 0, len(res.Log))
+		for _, line := range res.Log {
+			res.Rows = append(res.Rows, map[string]any{"output": line})
+		}
+		res.Columns = []string{"output"}
+		res.Log = nil
+		res.TextFallback = true
+	}
+	return res, nil
+}
+
+func firstErrorLine(stderr, stdout string) string {
+	for _, block := range []string{stderr, stdout} {
+		for _, line := range strings.Split(block, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, markerColumns) || strings.HasPrefix(line, markerRows) {
+				continue
+			}
+			return line
+		}
+	}
+	return ""
+}
+
+// parse cuts the marker lines out of stdout. Everything else is log output.
+func parse(stdout string) (cols []string, rows []map[string]any, logLines []string, err error) {
+	var rowLines []string
+	for _, line := range strings.Split(stdout, "\n") {
+		line = strings.TrimRight(line, "\r")
+		switch {
+		case strings.HasPrefix(line, markerColumns):
+			var parsed []string
+			if e := json.Unmarshal([]byte(strings.TrimPrefix(line, markerColumns)), &parsed); e == nil {
+				cols = parsed
+			}
+		case strings.HasPrefix(line, markerRows):
+			rowLines = append(rowLines, strings.TrimPrefix(line, markerRows))
+		case strings.TrimSpace(line) == "":
+			// blank line in the script's own output
+		default:
+			logLines = append(logLines, line)
+		}
+	}
+
+	for _, line := range rowLines {
+		decoded, e := decodeRows(line)
+		if e != nil {
+			return nil, nil, logLines, fmt.Errorf("cannot read the rows this script produced: %w", e)
+		}
+		rows = append(rows, decoded...)
+	}
+	if len(rows) > 0 {
+		return cols, rows, logLines, nil
+	}
+
+	// No emit() in the script: accept a bare JSON array or JSON objects printed
+	// one per line, which is what people write first.
+	if decoded, ok := tryJSON(strings.Join(logLines, "\n")); ok {
+		return nil, decoded, nil, nil
+	}
+	if decoded := objectsPerLine(logLines); len(decoded) > 0 {
+		return nil, decoded, nil, nil
+	}
+	return cols, rows, logLines, nil
+}
+
+func decodeRows(line string) ([]map[string]any, error) {
+	dec := json.NewDecoder(strings.NewReader(line))
+	dec.UseNumber()
+	var raw []json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
+		return nil, err
+	}
+	rows := make([]map[string]any, 0, len(raw))
+	for _, item := range raw {
+		rows = append(rows, decodeRow(item))
+	}
+	return rows, nil
+}
+
+func decodeRow(item json.RawMessage) map[string]any {
+	d := json.NewDecoder(bytes.NewReader(item))
+	d.UseNumber()
+	var obj map[string]any
+	if err := d.Decode(&obj); err == nil && obj != nil {
+		return obj
+	}
+	d = json.NewDecoder(bytes.NewReader(item))
+	d.UseNumber()
+	var value any
+	if err := d.Decode(&value); err != nil {
+		return map[string]any{"value": string(item)}
+	}
+	return map[string]any{"value": value}
+}
+
+func tryJSON(text string) ([]map[string]any, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || (trimmed[0] != '[' && trimmed[0] != '{') {
+		return nil, false
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	dec.UseNumber()
+	var raw json.RawMessage
+	if err := dec.Decode(&raw); err != nil {
+		return nil, false
+	}
+	if trimmed[0] == '[' {
+		rows, err := decodeRows(string(raw))
+		if err != nil || len(rows) == 0 {
+			return nil, false
+		}
+		return rows, true
+	}
+	return []map[string]any{decodeRow(raw)}, true
+}
+
+func objectsPerLine(lines []string) []map[string]any {
+	var rows []map[string]any
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "{") {
+			continue
+		}
+		d := json.NewDecoder(strings.NewReader(trimmed))
+		d.UseNumber()
+		var obj map[string]any
+		if err := d.Decode(&obj); err != nil || obj == nil {
+			continue
+		}
+		rows = append(rows, obj)
+	}
+	return rows
+}
+
+// prelude gives the script emit() and emitRow().
+const prelude = `// ----- added by mongocsv, keep your own code below -----
+const __mcsv_rows = [];
+globalThis.emit = function (docs) {
+  if (docs === null || docs === undefined) return;
+  if (typeof docs.toArray === "function") docs = docs.toArray();
+  if (!Array.isArray(docs)) docs = [docs];
+  for (let i = 0; i < docs.length; i++) __mcsv_rows.push(docs[i]);
+};
+globalThis.emitRow = function (doc) { __mcsv_rows.push(doc); };
+function __mcsv_plain(v) {
+  if (v === null || v === undefined) return null;
+  if (v instanceof Date) return { $date: v.toISOString() };
+  if (typeof v === "object") {
+    const kind = v._bsontype;
+    if (kind === "ObjectId") return { $oid: v.toHexString ? v.toHexString() : String(v) };
+    if (kind === "Decimal128" || kind === "Long" || kind === "Int32" || kind === "Double") {
+      return { $number: v.toString() };
+    }
+    if (kind === "Timestamp") return { $timestamp: v.toString() };
+    if (kind === "Binary") {
+      try { return { $binary: Buffer.from(v.buffer).toString("base64") }; } catch (e) { return { $binary: String(v) }; }
+    }
+    if (kind === "MinKey" || kind === "MaxKey") return { $key: String(v) };
+    if (typeof v.toJSON === "function") { try { return v.toJSON(); } catch (e) { return String(v); } }
+  }
+  return v;
+}
+function __mcsv_stringify(rows) {
+  return JSON.stringify(rows, function (key, value) { return __mcsv_plain(value); });
+}
+// ----- your script -----`
+
+// footer reports what emit() collected.
+const footer = `// ----- added by mongocsv -----
+if (__mcsv_rows.length > 0) {
+  const __mcsv_cols = [];
+  for (let i = 0; i < __mcsv_rows.length; i++) {
+    const doc = __mcsv_rows[i];
+    if (doc !== null && typeof doc === "object" && !Array.isArray(doc) && !(doc instanceof Date)) {
+      for (const key in doc) if (__mcsv_cols.indexOf(key) < 0) __mcsv_cols.push(key);
+    } else if (__mcsv_cols.indexOf("value") < 0) {
+      __mcsv_cols.push("value");
+    }
+  }
+  print("` + markerColumns + `" + JSON.stringify(__mcsv_cols));
+  print("` + markerRows + `" + __mcsv_stringify(__mcsv_rows));
+}`

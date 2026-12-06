@@ -1,0 +1,147 @@
+package config
+
+import (
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+)
+
+func TestURI(t *testing.T) {
+	conn := Connection{
+		Host:         "localhost",
+		Port:         "27018",
+		AuthDatabase: "admin",
+		Username:     "testuser",
+		Password:     "testpass",
+	}
+	raw, err := conn.URI()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("the URI does not parse: %v", err)
+	}
+	if parsed.Scheme != "mongodb" {
+		t.Errorf("scheme = %q", parsed.Scheme)
+	}
+	if parsed.Host != "localhost:27018" {
+		t.Errorf("host = %q", parsed.Host)
+	}
+	if parsed.User.Username() != "testuser" {
+		t.Errorf("user = %q", parsed.User.Username())
+	}
+	password, _ := parsed.User.Password()
+	if password != "testpass" {
+		t.Errorf("password = %q", password)
+	}
+	if parsed.Query().Get("authSource") != "admin" {
+		t.Errorf("authSource = %q", parsed.Query().Get("authSource"))
+	}
+}
+
+func TestURIKeepsDatabaseAndOptions(t *testing.T) {
+	conn := Connection{
+		Host:     "db.internal",
+		Port:     "27017",
+		Database: "sales",
+		Username: "reader",
+		Password: "p@ss:word/with?chars",
+		Options:  "?tls=true&replicaSet=rs0",
+	}
+	raw, err := conn.URI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Path != "/sales" {
+		t.Errorf("path = %q", parsed.Path)
+	}
+	if password, _ := parsed.User.Password(); password != "p@ss:word/with?chars" {
+		t.Errorf("password round trip = %q", password)
+	}
+	query := parsed.Query()
+	if query.Get("tls") != "true" || query.Get("replicaSet") != "rs0" {
+		t.Errorf("options = %v", query)
+	}
+	if query.Get("authSource") != "admin" {
+		t.Errorf("authSource should default to admin with a user, got %q", query.Get("authSource"))
+	}
+}
+
+func TestURIRejectsBadPort(t *testing.T) {
+	conn := Connection{Host: "localhost", Port: "not-a-port"}
+	if _, err := conn.URI(); err == nil {
+		t.Fatal("a bad port should be refused")
+	}
+	if _, err := (Connection{}).URI(); err == nil {
+		t.Fatal("an empty host should be refused")
+	}
+}
+
+func TestSaveAndLoad(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TimeoutSeconds != DefaultTimeoutSeconds || cfg.MongoshBin != DefaultMongoshBin {
+		t.Fatalf("defaults not applied: %+v", cfg)
+	}
+
+	cfg.PutConnection(Connection{Name: "Reporting", Host: "localhost", Port: "27018", Username: "u", Password: "secret"})
+	cfg.PutScript(Script{Name: "Paid orders", Code: "emit([]);"})
+	if err := cfg.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Errorf("config mode = %o, want 600", mode)
+		}
+	}
+
+	again, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, ok := again.FindConnection("reporting")
+	if !ok {
+		t.Fatal("the connection is not found by name")
+	}
+	if conn.Password != "secret" {
+		t.Errorf("password = %q", conn.Password)
+	}
+	if conn.AuthDatabase != "admin" {
+		t.Errorf("auth database should default to admin, got %q", conn.AuthDatabase)
+	}
+	if _, ok := again.FindScript("Paid orders"); !ok {
+		t.Fatal("the script is not found by name")
+	}
+}
+
+func TestRemove(t *testing.T) {
+	cfg := Default()
+	id := cfg.PutConnection(Connection{Host: "localhost"})
+	if !cfg.RemoveConnection(id) {
+		t.Fatal("remove reported nothing removed")
+	}
+	if len(cfg.Connections) != 0 {
+		t.Fatalf("connections left: %d", len(cfg.Connections))
+	}
+	if cfg.RemoveConnection(id) {
+		t.Fatal("removing twice should report false")
+	}
+}

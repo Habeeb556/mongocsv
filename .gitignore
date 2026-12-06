@@ -1,0 +1,15 @@
+# build output
+/dist/
+/rpmbuild/
+/mongocsv
+/mongocsv.exe
+*.rpm
+
+# local state (connections and passwords live here)
+config.json
+runs/
+
+# editor / OS
+.DS_Store
+.idea/
+.vscode/

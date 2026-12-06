@@ -1,0 +1,74 @@
+// Package testfake is a stand-in for the mongosh binary.
+//
+// A test starts the test binary itself as "mongosh" (the runner is pointed at
+// os.Args[0]) with FAKE_MONGOSH=1, and TestMain hands control to Main here.
+// That means the whole path — temp file, process, markers, CSV — is exercised
+// without a MongoDB server.
+package testfake
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+const (
+	// ModeEnv switches the test binary into fake mongosh mode.
+	ModeEnv = "FAKE_MONGOSH"
+
+	columns = "__MONGOCSV_COLS__"
+	rows    = "__MONGOCSV_ROWS__"
+)
+
+// Enabled reports whether this process should act as mongosh.
+func Enabled() bool { return os.Getenv(ModeEnv) == "1" }
+
+// Main reads the script the runner wrote and answers like mongosh would.
+func Main() int {
+	script := ""
+	args := os.Args[1:]
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "--file":
+			if i+1 < len(args) {
+				data, err := os.ReadFile(args[i+1])
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "cannot read %s\n", args[i+1])
+					return 3
+				}
+				script = string(data)
+				i++
+			}
+		case "--eval":
+			if i+1 < len(args) {
+				script = args[i+1]
+				i++
+			}
+		}
+	}
+
+	switch {
+	case strings.Contains(script, "FAKE_FAIL"):
+		fmt.Fprintln(os.Stderr, "MongoServerError: Authentication failed.")
+		return 1
+	case strings.Contains(script, "listDatabases"):
+		fmt.Println(`["admin","sales","warehouse"]`)
+		return 0
+	case strings.Contains(script, "db.version()"):
+		fmt.Println(`{"version":"8.0.4","ping":1}`)
+		return 0
+	case strings.Contains(script, "FAKE_TEXT"):
+		fmt.Println("first line")
+		fmt.Println("second line")
+		return 0
+	case strings.Contains(script, "FAKE_JSON"):
+		fmt.Println(`[{"name":"cid","total":5},{"name":"dee","total":7}]`)
+		return 0
+	case strings.Contains(script, "FAKE_ROWS"):
+		fmt.Println("read 2 documents")
+		fmt.Println(columns + `["name","total","customer.name"]`)
+		fmt.Println(rows + `[{"name":"ana","total":12.5,"customer":{"name":"ACME"}},{"name":"bo","total":21,"customer":{"name":"Beta"}}]`)
+		return 0
+	}
+	return 0
+}

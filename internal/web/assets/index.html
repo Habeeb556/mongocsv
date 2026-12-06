@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Mongo CSV</title>
+<link rel="icon" href="/assets/mongocsv.svg" type="image/svg+xml" />
+<link rel="stylesheet" href="/assets/style.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <img src="/assets/mongocsv.svg" alt="" width="28" height="28" />
+    <h1>Mongo&nbsp;CSV</h1>
+  </div>
+  <div class="topbar-meta">
+    <span id="busy" class="pill hidden">running&hellip;</span>
+    <span id="version" class="muted"></span>
+  </div>
+</header>
+
+<main>
+  <div class="column">
+    <section class="card">
+      <header class="card-head">
+        <h2>1. Connection</h2>
+        <span class="hint">saved on this server</span>
+      </header>
+
+      <div class="row">
+        <select id="conn-select" class="grow"></select>
+        <button id="conn-new" class="ghost" type="button">New</button>
+      </div>
+
+      <details class="details" open>
+        <summary>Settings</summary>
+        <div class="fields">
+          <label>Name<input id="conn-name" placeholder="Reporting replica" /></label>
+          <label>Host<input id="conn-host" placeholder="localhost" /></label>
+          <label>Port<input id="conn-port" inputmode="numeric" placeholder="27017" /></label>
+          <label>Database<input id="conn-db" placeholder="sales" /></label>
+          <label>Auth database<input id="conn-authdb" placeholder="admin" /></label>
+          <label>User<input id="conn-user" placeholder="reporting" autocomplete="off" /></label>
+          <label>Password<input id="conn-pass" type="password" placeholder="" autocomplete="new-password" /></label>
+          <label>Extra options<input id="conn-options" placeholder="tls=true&amp;replicaSet=rs0" /></label>
+        </div>
+      </details>
+
+      <div class="row wrap">
+        <button id="conn-save" class="primary" type="button">Save</button>
+        <button id="conn-test" type="button">Test</button>
+        <button id="conn-databases" type="button">Databases</button>
+        <button id="conn-delete" class="danger ghost" type="button">Delete</button>
+      </div>
+      <p id="conn-status" class="status"></p>
+      <ul id="db-list" class="db-list hidden"></ul>
+    </section>
+
+    <section class="card">
+      <header class="card-head">
+        <h2>2. Script</h2>
+        <span class="hint">mongosh JavaScript</span>
+      </header>
+
+      <div class="row">
+        <select id="script-select" class="grow"></select>
+        <button id="script-new" class="ghost" type="button">New</button>
+      </div>
+
+      <label class="field">Name<input id="script-name" placeholder="paid orders by month" /></label>
+      <textarea id="script-code" class="code" spellcheck="false" rows="15"></textarea>
+
+      <div class="row wrap">
+        <button id="script-save" class="primary" type="button">Save script</button>
+        <button id="script-delete" class="danger ghost" type="button">Delete</button>
+        <span class="hint">emit(rows) is what becomes the CSV</span>
+      </div>
+    </section>
+  </div>
+
+  <div class="column">
+    <section class="card">
+      <header class="card-head">
+        <h2>3. Run</h2>
+        <span id="run-target" class="hint"></span>
+      </header>
+
+      <div class="row wrap">
+        <button id="run" class="primary big" type="button">Run and make the CSV</button>
+        <label class="checkbox"><input id="excel" type="checkbox" checked /> Excel-friendly</label>
+      </div>
+      <p id="run-status" class="status"></p>
+
+      <div id="result" class="hidden">
+        <div class="row wrap">
+          <a id="download" class="button" href="#" download>Download CSV</a>
+          <span id="run-summary" class="muted"></span>
+        </div>
+        <p id="preview-note" class="hint hidden"></p>
+        <div class="table-wrap"><table id="preview"></table></div>
+        <details id="log-details" class="details hidden">
+          <summary>Script output</summary>
+          <pre id="log"></pre>
+        </details>
+      </div>
+    </section>
+
+    <section class="card">
+      <header class="card-head">
+        <h2>History</h2>
+        <span class="hint">the last 50 runs</span>
+      </header>
+      <div class="table-wrap"><table id="history"></table></div>
+    </section>
+  </div>
+</main>
+
+<footer>
+  <span>mongocsv</span> &middot; every query runs through the real <code>mongosh</code> on this server
+</footer>
+
+<script src="/assets/app.js"></script>
+</body>
+</html>

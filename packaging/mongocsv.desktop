@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Mongo CSV
+GenericName=MongoDB query to CSV
+Comment=Run a mongosh script and download the result as a CSV
+Exec=mongocsv gui
+Icon=mongocsv
+Terminal=false
+Categories=Development;Database;Office;
+Keywords=mongodb;mongo;csv;query;export;
+StartupNotify=false
