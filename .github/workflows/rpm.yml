@@ -56,7 +56,11 @@ jobs:
       - name: Install the packaging tools
         run: |
           set -eux
-          dnf -y install rpm-build tar gzip findutils curl shadow-utils systemd
+          # no `curl` here: the image ships curl-minimal, and asking for curl
+          # makes dnf refuse the whole transaction on the conflict
+          dnf -y install rpm-build tar gzip findutils shadow-utils systemd systemd-rpm-macros
+          rpm --eval '%{_unitdir}'
+          curl --version | head -n 1
 
       - name: Build the package
         run: |
